@@ -324,7 +324,7 @@ const fresh = () => ({
     { id: uid(), name: 'Self care', emoji: '💅', color: 'pink', items: [] }
   ],
   meals: {},
-  settings: { dark: false, acc: 'pink', sound: true, notify: false },
+  settings: { dark: false, acc: 'pink', sound: true, notify: false, push: false },
   cele: {}, fired: {}
 });
 let S;
@@ -340,6 +340,7 @@ let dbRef = null, dbTimer = 0;
 function save(skipBump) {
   if (!skipBump) S.updated = Date.now();
   try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  if (!skipBump && typeof queuePush === 'function') queuePush();
   if (dbRef) { clearTimeout(dbTimer); dbTimer = setTimeout(() => { dbRef.set({ json: JSON.stringify(S), updated: S.updated }).catch(() => {}); }, 1200); }
 }
 
@@ -619,7 +620,7 @@ function rMe() {
       <div class="setrow"><span>Dark mode</span><button class="switch" role="switch" aria-checked="${s.dark}" aria-label="Dark mode" data-act="set" data-k="dark"></button></div>
       <div class="setrow"><span>Colour</span><div class="swatches">${[['pink', '#b5768a', 'Rose'], ['lilac', '#8a7aa8', 'Lavender'], ['peach', '#7f9783', 'Sage'], ['sky', '#7691a8', 'Mist']].map(([k, c, n]) => `<button class="sw ${s.acc === k ? 'on' : ''}" style="background:${c}" data-act="acc" data-k="${k}" aria-label="${n} theme" title="${n}" aria-pressed="${s.acc === k}"></button>`).join('')}</div></div>
       <div class="setrow"><span>Sounds</span><button class="switch" role="switch" aria-checked="${s.sound}" aria-label="Sounds" data-act="set" data-k="sound"></button></div>
-      <div class="setrow"><span>Reminders<small>${s.notify ? 'On. Tasks with a reminder will ping you.' : 'Get a ping before tasks with a time'}</small></span><button class="switch" role="switch" aria-checked="${s.notify}" aria-label="Reminders" data-act="notify"></button></div>
+      <div class="setrow"><span>Reminders<small>${s.notify ? (s.push ? 'On, even when Bloom is closed' : 'On while Bloom is open') : 'Get a ping before tasks with a time'}</small></span><button class="switch" role="switch" aria-checked="${s.notify}" aria-label="Reminders" data-act="notify"></button></div>
     </div></div>
     <div class="card" style="margin-top:12px"><h3>Move to another phone</h3><p class="note" style="margin-top:6px">Your planner is saved on this device. Make a share code to back it up or move everything to a new phone, then paste the code there.</p>
       <div class="row" style="margin-top:12px"><button class="btn" data-act="mkcode">Make share code</button><button class="btn ghost" data-act="importcode">Paste a code</button></div></div>
@@ -701,29 +702,93 @@ async function readCode(code) {
 let pending = null;
 
 /* ---------- reminders ---------- */
+/* Push reminders: on the hosted site, a small Cloudflare service sends reminders even when Bloom is closed. */
+const HOSTED = 'serviceWorker' in navigator && 'PushManager' in window && location.protocol === 'https:' && !/claude\.ai|claudeusercontent/.test(location.hostname);
+const IOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const STANDALONE = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+let pushUrl = null;
+async function pushService() {
+  if (pushUrl !== null) return pushUrl;
+  try { const c = await (await fetch('push/config.json', { cache: 'no-store' })).json(); pushUrl = /^https:\/\/[a-z0-9.-]+\.workers\.dev$/.test(c.url || '') ? c.url : ''; } catch (e) { pushUrl = ''; }
+  return pushUrl;
+}
+const u8key = s => { s = s.replace(/-/g, '+').replace(/_/g, '/'); const b = atob(s + '==='.slice((s.length + 3) % 4)); return Uint8Array.from(b, c => c.charCodeAt(0)); };
+async function pushSub(create) {
+  const reg = await navigator.serviceWorker.ready;
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub && create) {
+    const svc = await pushService(); if (!svc) return null;
+    const { key } = await (await fetch(svc + '/vapid')).json();
+    sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: u8key(key) });
+  }
+  return sub;
+}
+function upcoming() {
+  const out = [], now = Date.now(), td = today();
+  for (let i = 0; i < 8; i++) {
+    const d = add(td, i);
+    tasksOn(d).forEach(t => {
+      if (!t.time || !(t.remind >= 0) || isDone(t, d)) return;
+      const [h, m] = t.time.split(':').map(Number);
+      const at = pd(d).setHours(h, m, 0, 0) - t.remind * 60000;
+      if (at > now - 60000) out.push({ id: (t.id + d).slice(0, 60), at, title: ((t.emoji ? t.emoji + ' ' : '') + t.title).slice(0, 100), body: t.remind ? 'In ' + durTxt(t.remind) + ', at ' + t12(t.time) : 'Starting now' });
+    });
+  }
+  return out.sort((x, y) => x.at - y.at).slice(0, 300);
+}
+let pushT = 0;
+function queuePush() { if (S.settings.push) { clearTimeout(pushT); pushT = setTimeout(syncPush, 2500); } }
+async function syncPush(force) {
+  if (!HOSTED || !S.settings.push) return;
+  try {
+    const sub = await pushSub(false), svc = await pushService();
+    if (!sub || !svc) return;
+    const reminders = upcoming(), sig = JSON.stringify(reminders.map(r => [r.id, r.at, r.title]));
+    let last = {}; try { last = JSON.parse(localStorage.getItem('bloom-push') || '{}'); } catch (e) {}
+    if (!force && last.sig === sig && Date.now() - (last.t || 0) < 12 * 3600e3) return;
+    const r = await fetch(svc + '/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sub: sub.toJSON(), reminders }) });
+    if (r.ok) localStorage.setItem('bloom-push', JSON.stringify({ sig, t: Date.now() }));
+  } catch (e) {}
+}
 async function enableNotify() {
-  S.settings.notify = !S.settings.notify;
-  if (S.settings.notify && 'Notification' in window) {
-    try { if (Notification.permission === 'default') await Notification.requestPermission(); } catch (e) {}
+  if (S.settings.notify) {
+    S.settings.notify = false;
+    if (S.settings.push) {
+      S.settings.push = false;
+      try { const sub = await pushSub(false), svc = await pushService(); if (sub && svc) { fetch(svc + '/unsubscribe', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sub: sub.toJSON() }) }).catch(() => {}); await sub.unsubscribe(); } } catch (e) {}
+      try { localStorage.removeItem('bloom-push'); } catch (e) {}
+    }
+    save(); render(); toast('Reminders off'); return;
+  }
+  if (HOSTED && IOS && !STANDALONE) { toast('First add Bloom to your Home Screen (Share, then Add to Home Screen), open it from there, then turn reminders on.'); return; }
+  let perm = 'default';
+  try { if ('Notification' in window) perm = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission; } catch (e) {}
+  S.settings.notify = true;
+  if (HOSTED && perm === 'granted') {
+    try {
+      const sub = await pushSub(true), svc = await pushService();
+      if (sub && svc) {
+        S.settings.push = true; save(); render(); await syncPush(true);
+        fetch(svc + '/test', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sub: sub.toJSON() }) }).catch(() => {});
+        toast('Reminders on. You\u2019ll get them even when Bloom is closed.'); return;
+      }
+    } catch (e) {}
   }
   save(); render();
-  if (S.settings.notify) {
-    const ok = 'Notification' in window && Notification.permission === 'granted';
-    toast(ok ? 'Reminders on. We\u2019ll ping you before timed tasks.' : 'Reminders on. They\u2019ll pop up here while Bloom is open.');
-  }
+  toast(perm === 'denied' ? 'Notifications are blocked in your settings, so reminders will pop up here while Bloom is open.' : 'Reminders on. They\u2019ll pop up here while Bloom is open.');
 }
 function notify(title, body) {
   chime();
   toast('\u23F0 ' + title + (body ? ' · ' + body : ''));
   try {
-    if ('Notification' in window && Notification.permission === 'granted') {
+    if (!S.settings.push && 'Notification' in window && Notification.permission === 'granted') {
       if (navigator.serviceWorker && navigator.serviceWorker.controller) navigator.serviceWorker.ready.then(r => r.showNotification(title, { body, icon: 'icon-192.png', badge: 'icon-192.png', tag: title }));
       else new Notification(title, { body, icon: 'icon-192.png' });
     }
   } catch (e) {}
 }
 function checkReminders() {
-  if (!S.settings.notify) return;
+  if (!S.settings.notify || (S.settings.push && document.hidden)) return;
   const td = today(), now = Date.now();
   tasksOn(td).forEach(t => {
     if (!t.time || t.remind < 0 || isDone(t, td)) return;
@@ -932,7 +997,8 @@ setInterval(() => {
   checkReminders();
 }, 20000);
 setTimeout(checkReminders, 1500);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { rollover(); checkReminders(); } });
+setTimeout(() => syncPush(), 3000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { rollover(); checkReminders(); syncPush(); } });
 addEventListener('claude:export', e => {
   try { e.detail.setRows('#tasklist', tasksOn(UI.view).map(t => ({ Task: t.title, Time: t12(t.time), Duration: durTxt(t.dur), Done: isDone(t, UI.view) ? 'Yes' : 'No', Notes: t.note || '' }))); } catch (err) {}
 });
